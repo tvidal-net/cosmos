@@ -7,7 +7,8 @@ HOMEPAGE = "https://github.com/OpenCentauri/atomscreen"
 LICENSE = "GPL-3.0-only"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=1ebbd3e34237af26da5dc08a4e440464"
 
-DEPENDS += "fontconfig openssl pkgconfig-native"
+# clang-native: the linuxfb crate runs bindgen at build time, which needs libclang.
+DEPENDS += "fontconfig openssl pkgconfig-native clang-native"
 RDEPENDS:${PN} += "fontconfig gui-switcher"
 
 INSANE_SKIP:${PN} = "already-stripped"
@@ -20,6 +21,8 @@ do_compile:prepend() {
 INITSCRIPT_NAME = "atomscreen"
 INITSCRIPT_PARAMS = "disable"
 
+# Point bindgen at libclang from clang-native instead of whatever the build host has.
+export LIBCLANG_PATH = "${STAGING_LIBDIR_NATIVE}"
 export BINDGEN_EXTRA_CLANG_ARGS = "${HOST_CC_ARCH}${TOOLCHAIN_OPTIONS} --target=${TARGET_SYS}"
 
 
