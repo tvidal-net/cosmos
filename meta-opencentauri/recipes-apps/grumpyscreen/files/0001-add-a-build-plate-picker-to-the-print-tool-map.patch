@@ -1,0 +1,306 @@
+From 63f4f5f3ea0035fb6106c8801999826914ee9fc7 Mon Sep 17 00:00:00 2001
+From: Claude Code by Anthropic <claude@tvidal.uk>
+Date: Tue, 22 Dec 2026 19:44:23 +0000
+Subject: [PATCH] add a build plate picker to the print tool map
+
+Each build plate needs its own bed mesh, and the mesh had to be loaded
+from the web interface before a print. The screen shown before a print
+already asks for the filament, so ask for the plate there too.
+
+A button under the table shows the mesh the print will use, and opens a
+list of the saved ones. The pick is sent with BED_MESH_PROFILE ahead of
+the print, only when it changed, and Back sends nothing.
+
+It is offered only where that macro remembers the loaded mesh, as COSMOS
+does. Elsewhere the start macro picks the mesh, so a choice made here
+could be ignored.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/mmu_panel.cpp      | 45 +++++++++++++++++++++
+ src/mmu_panel.h        |  3 ++
+ src/tool_map_panel.cpp | 90 ++++++++++++++++++++++++++++++++++++------
+ src/tool_map_panel.h   | 19 ++++++++-
+ 4 files changed, 145 insertions(+), 12 deletions(-)
+
+diff --git a/src/mmu_panel.cpp b/src/mmu_panel.cpp
+index 1245872..a501f59 100644
+--- a/src/mmu_panel.cpp
++++ b/src/mmu_panel.cpp
+@@ -1063,9 +1063,54 @@ bool MmuPanel::open_tool_map(const json &metadata, const std::string &filename,
+   }
+   refresh();
+   tool_map.open(backend, tools, filename, print);
++  request_plates();
+   return true;
+ }
+ 
++// COSMOS wraps BED_MESH_PROFILE to remember the mesh loaded between prints and
++// prints with that one. Elsewhere the start macro picks the mesh on its own, so
++// a choice made here could be ignored: do not offer it.
++void MmuPanel::request_plates() {
++  const uint32_t request = ++plates_request;
++  const json &objects = State::get_instance()->get_data("/printer_objs/objects"_json_pointer);
++  auto has = [&objects](const char *name) {
++    return objects.is_array() && std::find(objects.begin(), objects.end(), name) != objects.end();
++  };
++  if (!has("save_variables") || !has("gcode_macro BED_MESH_PROFILE") || !has("bed_mesh")) {
++    return;
++  }
++
++  // asked for each time: merged status updates never drop a removed profile
++  const json query = {{"objects", {{"bed_mesh", json::array({"profiles"})},
++                                   {"save_variables", json::array({"variables"})}}}};
++  ws.send_jsonrpc("printer.objects.query", query, [this, request](json &reply) {
++    const auto profiles = "/result/status/bed_mesh/profiles"_json_pointer;
++    const auto saved = "/result/status/save_variables/variables/bed_mesh"_json_pointer;
++    if (!reply.contains(profiles) || !reply[profiles].is_object()) {
++      return;
++    }
++    std::vector<std::string> names;
++    for (auto &profile : reply[profiles].items()) {
++      names.push_back(profile.key());
++    }
++    std::string selected = "default";
++    if (reply.contains(saved) && reply[saved].is_string()) {
++      const std::string name = reply[saved].template get<std::string>();
++      if (std::find(names.begin(), names.end(), name) != names.end()) {
++        selected = name;
++      }
++    }
++
++    std::lock_guard<std::mutex> guard(lv_lock);
++    if (request != plates_request || !tool_map.is_open()) {
++      return;
++    }
++    tool_map.set_plates(names, selected, [this](const std::string &name) {
++      ws.gcode_script(fmt::format("BED_MESH_PROFILE LOAD=\"{}\"", name));
++    });
++  });
++}
++
+ void MmuPanel::consume(json &j) {
+   if (cont == NULL) {
+     return;
+diff --git a/src/mmu_panel.h b/src/mmu_panel.h
+index fab77e5..3478ebd 100644
+--- a/src/mmu_panel.h
++++ b/src/mmu_panel.h
+@@ -118,6 +118,9 @@ class MmuPanel : public NotifyConsumer {
+ 
+   KWebSocketClient &ws;
+   ToolMapPanel tool_map;
++  // Offers the saved bed meshes in the tool map just opened.
++  void request_plates();
++  uint32_t plates_request = 0;  // ignores replies meant for an earlier tool map
+   std::vector<MmuBackend*> backends;
+   MmuBackend *backend;
+   lv_obj_t *cont;
+diff --git a/src/tool_map_panel.cpp b/src/tool_map_panel.cpp
+index f5223f7..b648531 100644
+--- a/src/tool_map_panel.cpp
++++ b/src/tool_map_panel.cpp
+@@ -69,6 +69,15 @@ void ToolMapPanel::create() {
+   lv_obj_set_flex_grow(title, 1);
+   lv_obj_set_style_pad_left(title, gap(), 0);
+ 
++  // hidden until set_plates() has a choice to offer
++  plate_btn = create_text_btn(controls, "", &ToolMapPanel::_handle_plate, this);
++  lv_obj_set_size(plate_btn, LV_PCT(27), touch_h());
++  lv_obj_t *plate_label = lv_obj_get_child(plate_btn, 0);
++  lv_label_set_long_mode(plate_label, LV_LABEL_LONG_DOT);
++  lv_obj_set_width(plate_label, LV_PCT(100));
++  lv_obj_set_style_text_align(plate_label, LV_TEXT_ALIGN_CENTER, 0);
++  lv_obj_add_flag(plate_btn, LV_OBJ_FLAG_HIDDEN);
++
+   print_btn = std::make_unique<ButtonContainer>(controls, Icons::PRINT, "Print",
+                                                 &ToolMapPanel::_handle_action, this);
+   back_btn = std::make_unique<ButtonContainer>(controls, Icons::BACK, "Back",
+@@ -120,6 +129,7 @@ void ToolMapPanel::open(MmuBackend *b, const std::vector<MmuFileTool> &t,
+   for (const MmuFileTool &tool : tools) {
+     want.push_back(mmu_slot_for_tool(backend->slots, tool.tool));
+   }
++  set_plates({}, "", nullptr);
+   lv_label_set_text(title, fmt::format("Preparing {}", filename).c_str());
+   lv_obj_clear_flag(cont, LV_OBJ_FLAG_HIDDEN);
+   lv_obj_move_foreground(cont);
+@@ -127,10 +137,28 @@ void ToolMapPanel::open(MmuBackend *b, const std::vector<MmuFileTool> &t,
+   update();
+ }
+ 
++void ToolMapPanel::set_plates(const std::vector<std::string> &names, const std::string &selected,
++                              std::function<void(const std::string &)> load) {
++  plates = names;
++  plate = want_plate = selected;
++  load_plate = load;
++  update_plate();
++}
++
++void ToolMapPanel::update_plate() {
++  if (plates.size() < 2) {
++    lv_obj_add_flag(plate_btn, LV_OBJ_FLAG_HIDDEN);
++    return;
++  }
++  set_btn_label(plate_btn, want_plate.c_str());
++  lv_obj_clear_flag(plate_btn, LV_OBJ_FLAG_HIDDEN);
++}
++
+ void ToolMapPanel::close() {
+   close_picker();
+   backend = NULL;
+   print = nullptr;
++  load_plate = nullptr;
+   if (cont != NULL) {
+     lv_obj_add_flag(cont, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_background(cont);
+@@ -296,17 +324,9 @@ void ToolMapPanel::show_picker(size_t t) {
+   const MmuFileTool &tool = tools[t];
+   const std::vector<MmuSlot> &slots = backend->slots;
+ 
+-  if (picker == NULL) {
+-    picker_box = create_popout(&picker, &ToolMapPanel::_handle_close_picker, this);
+-    lv_obj_set_flex_flow(picker_box, LV_FLEX_FLOW_ROW_WRAP);
+-  }
+-  lv_obj_clean(picker_box);
++  lv_obj_t *head = start_picker();
+   picking = (int)t;
+ 
+-  lv_obj_t *head = lv_label_create(picker_box);
+-  lv_obj_set_width(head, LV_PCT(100));
+-  lv_obj_set_style_text_font(head, scale_font(14), 0);
+-
+   const bool mappable = backend->can_map_tool(tool.tool);
+   if (!mappable) {
+     lv_label_set_long_mode(head, LV_LABEL_LONG_WRAP);
+@@ -326,13 +346,58 @@ void ToolMapPanel::show_picker(size_t t) {
+     }
+   }
+ 
+-  lv_obj_t *cancel = create_text_btn(picker_box, mappable ? "Cancel" : "Close",
+-                                     &ToolMapPanel::_handle_close_picker, this);
++  finish_picker(mappable ? "Cancel" : "Close");
++}
++
++lv_obj_t *ToolMapPanel::start_picker() {
++  if (picker == NULL) {
++    picker_box = create_popout(&picker, &ToolMapPanel::_handle_close_picker, this);
++    lv_obj_set_flex_flow(picker_box, LV_FLEX_FLOW_ROW_WRAP);
++  }
++  lv_obj_clean(picker_box);
++
++  lv_obj_t *head = lv_label_create(picker_box);
++  lv_obj_set_width(head, LV_PCT(100));
++  lv_obj_set_style_text_font(head, scale_font(14), 0);
++  return head;
++}
++
++void ToolMapPanel::finish_picker(const char *cancel_text) {
++  lv_obj_t *cancel = create_text_btn(picker_box, cancel_text, &ToolMapPanel::_handle_close_picker, this);
+   lv_obj_set_size(cancel, LV_PCT(100), scale_r(40));
+   lv_obj_scroll_to_y(picker_box, 0, LV_ANIM_OFF);
+   show_popout(picker);
+ }
+ 
++void ToolMapPanel::show_plate_picker() {
++  lv_label_set_text(start_picker(), "Build plate:");
++  const int cols = 3;
++  const int tile_w = (popout_row_w() - (cols - 1) * gap()) / cols;
++  for (size_t i = 0; i < plates.size(); i++) {
++    lv_obj_t *b = create_text_btn(picker_box, plates[i].c_str(), &ToolMapPanel::_handle_pick_plate, this);
++    lv_obj_set_size(b, tile_w, touch_h());
++    lv_obj_set_user_data(b, (void*)(intptr_t)i);
++    lv_obj_t *label = lv_obj_get_child(b, 0);
++    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
++    lv_obj_set_width(label, LV_PCT(100));
++    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
++    if (plates[i] == want_plate) {
++      lv_obj_set_style_border_color(b, theme_primary(), 0);
++      lv_obj_set_style_border_width(b, scale_r(2), 0);
++    }
++  }
++  finish_picker("Cancel");
++}
++
++void ToolMapPanel::pick_plate(lv_event_t *e) {
++  const size_t i = (size_t)(intptr_t)lv_obj_get_user_data(lv_event_get_current_target(e));
++  if (i < plates.size()) {
++    want_plate = plates[i];
++  }
++  close_picker();
++  update_plate();
++}
++
+ void ToolMapPanel::pick(lv_event_t *e) {
+   const int slot = (int)(intptr_t)lv_obj_get_user_data(lv_event_get_current_target(e));
+   const int t = picking;
+@@ -365,6 +430,9 @@ void ToolMapPanel::handle_action(lv_event_t *e) {
+         backend->map_tool(tool, want[t]);
+       }
+     }
++    if (load_plate && want_plate != plate) {
++      load_plate(want_plate);
++    }
+     std::function<void()> p = print;
+     close();
+     if (p) {
+diff --git a/src/tool_map_panel.h b/src/tool_map_panel.h
+index b0c54ea..c4f9718 100644
+--- a/src/tool_map_panel.h
++++ b/src/tool_map_panel.h
+@@ -12,7 +12,8 @@
+ 
+ // Print-start tool mapping: one table row per tool the file uses and the slot
+ // feeding it. Tapping a row picks another slot. Picks are held until Print,
+-// which sends them through MmuBackend::map_tool(); Back sends nothing.
++// which sends them through MmuBackend::map_tool(); Back sends nothing. The
++// build plate can be picked here too, on printers that remember its bed mesh.
+ class ToolMapPanel {
+  public:
+   ~ToolMapPanel();
+@@ -20,12 +21,18 @@ class ToolMapPanel {
+   // caller holds lv_lock; print() starts the job after the screen closes
+   void open(MmuBackend *backend, const std::vector<MmuFileTool> &tools,
+             const std::string &filename, std::function<void()> print);
++  // The saved bed meshes to pick the build plate from, and the one the printer
++  // would use; load() selects another. Caller holds lv_lock.
++  void set_plates(const std::vector<std::string> &names, const std::string &selected,
++                  std::function<void(const std::string &)> load);
+   void close();
+   bool is_open() const;
+   void update();  // backend state changed; caller holds lv_lock
+ 
+   static void _handle_table(lv_event_t *e) { ((ToolMapPanel*)e->user_data)->handle_table(e); }
+   static void _handle_pick(lv_event_t *e) { ((ToolMapPanel*)e->user_data)->pick(e); }
++  static void _handle_plate(lv_event_t *e) { ((ToolMapPanel*)e->user_data)->show_plate_picker(); }
++  static void _handle_pick_plate(lv_event_t *e) { ((ToolMapPanel*)e->user_data)->pick_plate(e); }
+   static void _handle_close_picker(lv_event_t *e) { ((ToolMapPanel*)e->user_data)->close_picker(); }
+   static void _handle_action(lv_event_t *e) { ((ToolMapPanel*)e->user_data)->handle_action(e); }
+ 
+@@ -43,6 +50,12 @@ class ToolMapPanel {
+   void handle_table(lv_event_t *e);
+   void show_picker(size_t t);
+   void pick(lv_event_t *e);
++  // empties the picker, creating it on first use, and gives it a heading
++  lv_obj_t *start_picker();
++  void finish_picker(const char *cancel_text);
++  void update_plate();
++  void show_plate_picker();
++  void pick_plate(lv_event_t *e);
+   void close_picker();
+   void handle_action(lv_event_t *e);
+   void assign(size_t t, int slot);
+@@ -53,10 +66,14 @@ class ToolMapPanel {
+   std::vector<RowPaint> paint;   // per tool, for the draw callback
+   std::function<void()> print;
+   int picking = -1;              // tool index whose picker is open
++  std::vector<std::string> plates;
++  std::string plate, want_plate;  // the printer's plate, and the picked one
++  std::function<void(const std::string &)> load_plate;
+ 
+   lv_obj_t *cont = NULL;
+   lv_obj_t *table = NULL;
+   lv_obj_t *title = NULL;
++  lv_obj_t *plate_btn = NULL;
+   std::unique_ptr<ButtonContainer> back_btn;
+   std::unique_ptr<ButtonContainer> print_btn;
+   lv_obj_t *picker = NULL;

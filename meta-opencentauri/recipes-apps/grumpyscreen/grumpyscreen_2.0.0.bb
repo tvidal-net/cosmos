@@ -13,6 +13,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 SRC_URI = "gitsm://github.com/pellcorp/grumpyscreen.git;protocol=https;branch=main \
     file://grumpyscreen.init \
     file://grumpyscreen.cfg \
+    file://0001-add-a-build-plate-picker-to-the-print-tool-map.patch \
 "
 
 SRCREV = "f71bdb6ac1cf4fbd872284236ffea01be6c737f8"
