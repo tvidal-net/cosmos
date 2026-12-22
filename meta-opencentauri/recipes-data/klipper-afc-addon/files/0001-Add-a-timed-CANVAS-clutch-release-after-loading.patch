@@ -1,0 +1,186 @@
+From 9d50462bb8c59ba851cd582f41ec916540d1b6fc Mon Sep 17 00:00:00 2001
+From: Claude Code by Anthropic <claude@tvidal.uk>
+Date: Tue, 22 Dec 2026 15:28:09 +0000
+Subject: [PATCH] Add a timed CANVAS clutch release after loading
+
+The CANVAS feeder clutch opens with a kick of up to about 50 ms after
+feeding forward. A distance release always turns the motor by at least
+one hall tick, which can engage the clutch the other way, so the feeder
+keeps holding the filament while the extruder pulls it.
+
+Add disengage_time to time the release instead, and run it before the
+extruder pulls the filament through the toolhead. It defaults to 0,
+which keeps the distance release. Releases after retracting are
+unchanged.
+---
+ extras/AFC_canvas_lane.py     | 35 +++++++++++++++++++--
+ tests/test_AFC_canvas_lane.py | 59 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 91 insertions(+), 3 deletions(-)
+
+diff --git a/extras/AFC_canvas_lane.py b/extras/AFC_canvas_lane.py
+index 429126a..b011c68 100644
+--- a/extras/AFC_canvas_lane.py
++++ b/extras/AFC_canvas_lane.py
+@@ -100,6 +100,8 @@ class AFCCanvasLane(AFCLane):
+             buttons.register_buttons([self.odometer_pin], self.odometer_callback)
+ 
+         self.disengage_distance = config.getfloat("disengage_distance", 1.0)
++        # Release after feeding forward with a timed kick instead of a distance, 0 disables it
++        self.disengage_time = config.getfloat("disengage_time", 0.0, minval=0.0, maxval=0.5)
+         self.pulse_before_unload = config.getboolean("pulse_before_unload", True)
+ 
+         self._register_frontend_compat_aliases()
+@@ -259,9 +261,15 @@ class AFCCanvasLane(AFCLane):
+         """
+         Back the motor off slightly so the filament is no longer locked in place.
+ 
+-        :param direction: Motor direction sign to release towards
++        With disengage_time set, a release after feeding forward is timed: a short kick opens
++        the clutch, while turning by even one hall tick can engage it the other way.
++
++        :param direction: Sign of the feed to release from, the motor turns the opposite way
+         :param gcmd: command context the release move runs through
+         """
++        if direction >= 0 and self.disengage_time > 0:
++            self._timed_disengage()
++            return
+         if self.disengage_distance <= 0:
+             self.do_enable(False)
+             return
+@@ -288,6 +296,20 @@ class AFCCanvasLane(AFCLane):
+         finally:
+             self.do_enable(False)
+ 
++    def _timed_disengage(self) -> None:
++        """
++        Kick the motor backwards for disengage_time to open the clutch after feeding forward.
++        """
++        self.reactor.pause(self.reactor.monotonic() + 0.5)
++        start = self.reactor.monotonic()
++        try:
++            self.canvas_motor.drv8833_set_speed(-30.0)
++            self.reactor.pause(start + self.disengage_time)
++        finally:
++            self.canvas_motor.drv8833_set_speed(0.0)
++        elapsed_ms = (self.reactor.monotonic() - start) * 1000.0
++        self.logger.debug(f"{self.name}: timed release took {elapsed_ms:.0f} ms")
++
+     def odometer_callback(self, eventtime, state):
+         state = bool(state)
+         if state and not self._last_odometer_state:
+@@ -492,6 +514,11 @@ class AFCCanvasLane(AFCLane):
+ 
+                     continue
+ 
++            timed_release = self.disengage_time > 0
++            if timed_release:
++                # Release before the extruder pulls the filament tight against the clutch
++                self.disengage_motors(1.0, gcmd)
++
+             self.reset_odometer()
+ 
+             if self.extruder_obj.tool_stn > 0:
+@@ -499,7 +526,8 @@ class AFCCanvasLane(AFCLane):
+ 
+             if self.odometer_count <= self.odometer_load_threshold:
+                 self.logger.warning(f"Odometer count after load is {self.odometer_count}, which may mean the filament was not grabbed by the extruder. Attempting to unload.")
+-                self.disengage_motors(1.0, gcmd) # The motors would be locked at this point, so disengage them before trying to unload
++                if not timed_release:
++                    self.disengage_motors(1.0, gcmd) # The motors would be locked at this point, so disengage them before trying to unload
+                 if self.extruder_obj.tool_stn_unload > 0:
+                     self.afc.move_e_pos(-self.extruder_obj.tool_stn_unload, self.extruder_obj.tool_unload_speed, "CANVAS tool unload", wait_tool=True)
+ 
+@@ -516,7 +544,8 @@ class AFCCanvasLane(AFCLane):
+                 self.disengage_motors(-1.0, gcmd)
+                 continue
+ 
+-            self.disengage_motors(1.0, gcmd)
++            if not timed_release:
++                self.disengage_motors(1.0, gcmd)
+             return True, ""
+ 
+         # Failure case
+diff --git a/tests/test_AFC_canvas_lane.py b/tests/test_AFC_canvas_lane.py
+index d616607..e00949a 100644
+--- a/tests/test_AFC_canvas_lane.py
++++ b/tests/test_AFC_canvas_lane.py
+@@ -50,6 +50,7 @@ def _make_canvas_lane(name="lane1"):
+     lane.tool_unload_lane_extra_distance = 7.0
+     lane.tool_unload_lane_extra_speed = 18.0
+     lane.disengage_distance = 2.0
++    lane.disengage_time = 0.0
+     lane.dist_hub = 100.0
+     lane.loaded_to_hub = False
+     lane._load_state = True
+@@ -497,6 +498,44 @@ class TestAFCCanvasLaneDisengageMotors:
+ 
+         lane.canvas_motor.drv8833_set_speed.assert_called_once_with(0.0)
+ 
++    @pytest.mark.parametrize("direction", [1.0, 0.0])
++    def test_timed_release_kicks_backwards_then_stops(self, monkeypatch, direction):
++        lane = _make_configured_canvas_lane(monkeypatch, disengage_time=0.04)
++        lane.move = MagicMock()
++        lane.reactor.monotonic = MagicMock(side_effect=[10.0, 10.5, 10.542])
++        lane.reactor.pause = MagicMock()
++
++        lane.disengage_motors(direction, MagicMock())
++
++        lane.move.assert_not_called()
++        assert lane.reactor.pause.call_args_list == [call(10.5), call(pytest.approx(10.54))]
++        assert lane.canvas_motor.drv8833_set_speed.call_args_list == [call(-30.0), call(0.0)]
++
++    def test_timed_release_keeps_distance_after_retracting(self, monkeypatch):
++        lane = _make_configured_canvas_lane(monkeypatch, disengage_time=0.04)
++        lane.short_moves_accel = 400.0
++        lane.move = MagicMock()
++        lane.canvas_motor.active = False
++        gcmd = MagicMock()
++
++        lane.disengage_motors(-1.0, gcmd)
++
++        lane.move.assert_called_once_with(
++            1.0, 30.0, 400.0, False, wait_for_completion=False, gcmd=gcmd
++        )
++
++    def test_timed_release_stops_motor_when_pause_fails(self, monkeypatch):
++        lane = _make_configured_canvas_lane(monkeypatch, disengage_time=0.04)
++        lane.reactor.pause = MagicMock(side_effect=[None, RuntimeError("release failed")])
++
++        with pytest.raises(RuntimeError, match="release failed"):
++            lane.disengage_motors(1.0, MagicMock())
++
++        assert lane.canvas_motor.drv8833_set_speed.call_args_list == [call(-30.0), call(0.0)]
++
++    def test_timed_release_is_disabled_by_default(self, monkeypatch):
++        assert _make_configured_canvas_lane(monkeypatch).disengage_time == 0.0
++
+ 
+ class TestAFCCanvasLaneApplyCanvasLed:
+     def test_maps_fractional_red_and_white_channels_to_pwm(self, monkeypatch):
+@@ -556,6 +595,26 @@ def _make_canvas_tool_lane(monkeypatch, sensor_states=None):
+ 
+ 
+ class TestAFCCanvasLaneCanvasToolLoad:
++    @pytest.mark.parametrize("grabbed", [True, False])
++    def test_timed_release_runs_once_before_the_extruder_pulls(self, monkeypatch, grabbed):
++        lane = _make_canvas_tool_lane(monkeypatch, sensor_states=[False, True])
++        lane.disengage_time = 0.04
++        lane.load_attempts = 1
++        lane.extruder_obj.tool_stn_unload = 0.0
++        lane.hub_obj = None
++        events = []
++        lane.disengage_motors.side_effect = lambda direction, gcmd: events.append(direction)
++
++        def record_extruder_feed(distance, speed, label, wait_tool=True):
++            events.append(label)
++            lane.odometer_count = 4 if grabbed else 0
++
++        lane.afc.move_e_pos.side_effect = record_extruder_feed
++
++        assert lane.canvas_tool_load(MagicMock())[0] is grabbed
++
++        assert events == [1.0, "CANVAS tool load"] + ([] if grabbed else [-1.0])
++
+     def test_loads_after_sensor_triggers_and_feeds_extruder(self, monkeypatch):
+         lane = _make_canvas_tool_lane(monkeypatch, sensor_states=[False, False, True])
+         lane.loaded_to_hub = False

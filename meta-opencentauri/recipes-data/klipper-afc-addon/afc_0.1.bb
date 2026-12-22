@@ -12,6 +12,7 @@ SRC_URI = " \
     file://canvas.cfg \
     file://boxturtle.cfg \
     file://canvas_rfid.cfg \
+    file://0001-Add-a-timed-CANVAS-clutch-release-after-loading.patch \
 "
 
 SRCREV = "b1e8e18ba0a155440f5903b6e1a7c07dd4ba7bc4"
